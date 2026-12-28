@@ -177,6 +177,8 @@ void test_version() {
     parse_result_t result = parse_nbd_client_args(argc, argv, &client);
     
     TEST_ASSERT(result.show_version, "Should set show_version flag");
+    TEST_ASSERT(result.should_exit, "Should exit for -V");
+    TEST_ASSERT(result.exit_code == 0, "Should have exit code 0 for -V");
     
     free_client_fields(&client);
 }
