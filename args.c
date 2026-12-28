@@ -207,6 +207,7 @@ timeout:
             break;
         case 'V':
             result.show_version = true;
+            result.should_exit = true;
             return result;
         case 'x':
             client->tls = true;
