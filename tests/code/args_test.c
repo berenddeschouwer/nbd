@@ -183,6 +183,24 @@ void test_version() {
     free_client_fields(&client);
 }
 
+void test_help() {
+    printf("\n=== Testing help option ===\n");
+    
+    CLIENT client;
+    init_client(&client);
+    
+    char *argv[] = {"nbd-client", "--help"};
+    int argc = sizeof(argv) / sizeof(argv[0]);
+    
+    parse_result_t result = parse_nbd_client_args(argc, argv, &client);
+    
+    TEST_ASSERT(result.should_exit, "Should exit for --help");
+    TEST_ASSERT(result.exit_code == 0, "Should have exit code 0 for --help");
+    TEST_ASSERT_STR_EQ(result.error_msg, "", "Should have no error message for --help");
+    
+    free_client_fields(&client);
+}
+
 void test_netlink_options() {
     printf("\n=== Testing HAVE_NETLINK conditional options ===\n");
     
@@ -264,6 +282,7 @@ int main() {
     test_disconnect();
     test_list_exports();
     test_version();
+    test_help();
     test_netlink_options();
     test_error_cases();
     
