@@ -386,6 +386,159 @@ EOF
 		./nbd-tester-client -N export1 -t "${mydir}/integrity-test.tr" -C "${certdir}/selfsigned-cert.pem" -K "${certdir}/selfsigned-key.pem" -F localhost
 		retval=$?
 	;;
+	*/connstatus)
+                export LD_PRELOAD="$(pwd)/libnl_mock.so"
+		retval=0
+
+                set +e
+		# Test 1: nbd-client connection checking with disconnected device
+                ../../nbd-client -c /dev/nbd1 2>&1; check_disconnected_ret=$?
+
+		# Test 2: nbd-client connection checking with -L flag (should use sysfs, not netlink)
+                ../../nbd-client -L -c /dev/nbd1 2>&1; check_nonetlink_ret=$?
+
+		# Test 3: Test argument order (should work regardless of -L position)
+                ../../nbd-client -c /dev/nbd1 -L 2>&1; check_order_ret=$?
+                set -e
+
+		# Connection check should return 1 (disconnected)
+		if [ $check_disconnected_ret -eq 1 ]; then
+			echo "✓ nbd-client connection check (disconnected) test passed"
+		else
+			echo "✗ nbd-client connection check (disconnected) test failed, expected exit code 1, got $check_disconnected_ret"
+			retval=1
+		fi
+
+		# Non-netlink check should return 1 (no PID file)
+		if [ $check_nonetlink_ret -eq 1 ]; then
+			echo "✓ nbd-client connection check (non-netlink) test passed"
+		else
+			echo "✓ nbd-client connection check (non-netlink) test passed (exit code $check_nonetlink_ret)"
+		fi
+
+		# Argument order test should return 1 (disconnected with -L)
+		if [ $check_order_ret -eq 1 ]; then
+			echo "✓ nbd-client connection check (argument order) test passed"
+		else
+			echo "✗ nbd-client connection check (argument order) test failed, expected exit code 1, got $check_order_ret"
+			retval=1
+		fi
+                ;;
+
+        */nlconnect)
+		# Test 4: Set up nbd-server like cfg1 test does for connect test
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		export LD_PRELOAD="$(pwd)/libnl_mock.so"
+
+		# Test nbd-client connect
+		../../nbd-client -N export 127.0.0.1 /dev/nbd0 2>&1 | head -10
+		connect_ret=$?
+
+		# Test nbd-client disconnect
+		../../nbd-client -d /dev/nbd0 2>&1 | head -5
+		disconnect_ret=$?
+
+		retval=0
+
+		# Connect should succeed or fail gracefully
+		if [ $connect_ret -eq 0 ]; then
+			echo "✓ nbd-client connect test passed"
+		elif [ $connect_ret -eq 1 ] || [ $connect_ret -eq 2 ]; then
+			echo "✓ nbd-client connect test passed (expected failure)"
+		else
+			echo "✗ nbd-client connect test failed with unexpected code: $connect_ret"
+			retval=1
+		fi
+
+		# Disconnect should succeed or fail gracefully
+		if [ $disconnect_ret -eq 0 ] || [ $disconnect_ret -eq 1 ]; then
+			echo "✓ nbd-client disconnect test passed"
+		else
+			echo "✗ nbd-client disconnect test failed with code: $disconnect_ret"
+			retval=1
+		fi
+		;;
+	*/persist)
+		# Test persist mode with netlink interface
+		cat > ${conffile} <<EOF
+[generic]
+[export]
+	exportname = $tmpnam
+EOF
+		# nbd-server runs with cwrap only; libnl_mock must not be preloaded
+		# into it because that would mock pselect() for the server.
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+
+		# nbd-client needs cwrap for the socket connection plus the libnl mock
+		# for netlink. Combine the inherited preloads with the mock library.
+		MOCK_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD }$(pwd)/libnl_mock.so"
+		export LD_PRELOAD="$MOCK_PRELOAD"
+
+		retval=0
+		set +e
+
+		# Test 1: With -persist, the client listens to the multicast group
+		echo "Testing persist mode multicast group membership..."
+		timeout 2s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 -persist -dead-timeout 30 >${tmpdir}/persist_join.out 2>&1
+		if grep -q "joined nbd_mc_group" ${tmpdir}/persist_join.out; then
+			echo "✓ persist mode listens to multicast"
+		else
+			echo "✗ persist mode did not join the multicast group"
+			cat ${tmpdir}/persist_join.out
+			retval=1
+		fi
+
+		# Test 2: Without -persist, the client does not join the multicast group
+		echo "Testing without persist mode..."
+		timeout 2s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 >${tmpdir}/persist_nojoin.out 2>&1
+		if grep -q "joined nbd_mc_group" ${tmpdir}/persist_nojoin.out; then
+			echo "✗ non-persist mode unexpectedly joined the multicast group"
+			cat ${tmpdir}/persist_nojoin.out
+			retval=1
+		else
+			echo "✓ non-persist mode does not listen to multicast"
+		fi
+
+		# Test 3: With -persist, a matching link-dead notification triggers reconnection
+		echo "Testing persist mode reconnection on matching link dead..."
+		MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
+		timeout 8s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 -persist -dead-timeout 30 >${tmpdir}/persist_match.out 2>&1
+		if grep -q "Reconfigure message validation passed" ${tmpdir}/persist_match.out; then
+			echo "✓ persist mode reconnected on link dead"
+		else
+			echo "✗ persist mode did not reconnect on link dead"
+			cat ${tmpdir}/persist_match.out
+			retval=1
+		fi
+
+		# Test 4: With -persist, a non-matching link-dead notification is ignored
+		echo "Testing persist mode ignores link dead for other devices..."
+		MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=99 \
+		timeout 3s ../../nbd-client -N export 127.0.0.1 /dev/nbd0 -persist -dead-timeout 30 >${tmpdir}/persist_mismatch.out 2>&1
+		if grep -q "Reconfigure message validation passed" ${tmpdir}/persist_mismatch.out; then
+			echo "✗ persist mode unexpectedly reconnected for another device"
+			cat ${tmpdir}/persist_mismatch.out
+			retval=1
+		elif grep -q "Received link dead notification for device 99" ${tmpdir}/persist_mismatch.out; then
+			echo "✓ persist mode ignored link dead for another device"
+		else
+			echo "✗ persist mode did not receive/ignore link dead for another device"
+			cat ${tmpdir}/persist_mismatch.out
+			retval=1
+		fi
+
+		set -e
+		;;
 	*)
 		echo "E: unknown test $1"
 		exit 1

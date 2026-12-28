@@ -19,17 +19,15 @@
  */
 
 #include "config.h"
-#include "lfs.h"
+#include "nbd.h"
 
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/types.h>
 #include <unistd.h>
-#include <netinet/tcp.h>
 #include <netinet/in.h>
 #include <netdb.h>
-#include "netdb-compat.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -39,12 +37,9 @@
 #include <sys/mman.h>
 #include <signal.h>
 #include <errno.h>
-#include <getopt.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <time.h>
-
-#include <linux/ioctl.h>
 
 #if HAVE_NETLINK
 #include "nbd-netlink.h"
@@ -62,6 +57,7 @@
 
 #include "nbdclt.h"
 #include "nbdtab_parser.tab.h"
+#include "args.h"
 
 CLIENT* cur_client;
 extern FILE *yyin, *yyout;
@@ -79,6 +75,7 @@ void nbdtab_set_property(char *property, char *val) {
 	SET_PROP("priority", priority, val);
 	SET_PROP("bs", bs, strtol(val, NULL, 10));
 	SET_PROP("timeout", timeout, strtol(val, NULL, 10));
+	SET_PROP("dead-timeout", dead_conn_timeout, strtol(val, NULL, 10));
 	SET_PROP("conns", nconn, strtol(val, NULL, 10));
 	if(*property != '_') {
 		fprintf(stderr, "Warning: unknown option '%s' found in nbdtab file", property);
@@ -162,9 +159,8 @@ static struct nl_sock *get_nbd_socket(int *driver_id) {
 	return socket;
 }
 
-static void netlink_configure(int index, int *sockfds, int num_connects,
-			      u64 size64, int blocksize, uint16_t flags,
-			      int timeout, const char *identifier) {
+static void netlink_configure(int index, int *sockfds, uint16_t flags,
+			      const char *identifier) {
 	struct nl_sock *socket;
 	struct nlattr *sock_attr;
 	struct nl_msg *msg;
@@ -181,18 +177,22 @@ static void netlink_configure(int index, int *sockfds, int num_connects,
 		    NBD_CMD_CONNECT, 0);
 	if (index >= 0)
 		NLA_PUT_U32(msg, NBD_ATTR_INDEX, index);
-	NLA_PUT_U64(msg, NBD_ATTR_SIZE_BYTES, size64);
-	NLA_PUT_U64(msg, NBD_ATTR_BLOCK_SIZE_BYTES, blocksize);
+	NLA_PUT_U64(msg, NBD_ATTR_SIZE_BYTES, cur_client->size64);
+	NLA_PUT_U64(msg, NBD_ATTR_BLOCK_SIZE_BYTES, cur_client->bs);
 	NLA_PUT_U64(msg, NBD_ATTR_SERVER_FLAGS, flags);
-	if (timeout)
-		NLA_PUT_U64(msg, NBD_ATTR_TIMEOUT, timeout);
+	if (cur_client->timeout)
+		NLA_PUT_U64(msg, NBD_ATTR_TIMEOUT, cur_client->timeout);
+	if (cur_client->dead_conn_timeout)
+		NLA_PUT_U64(msg, NBD_ATTR_DEAD_CONN_TIMEOUT, cur_client->dead_conn_timeout);
+	else if (cur_client->persist)
+		NLA_PUT_U64(msg, NBD_ATTR_DEAD_CONN_TIMEOUT, 30); /* Default 30 seconds for persist mode */
 	if (identifier)
 		NLA_PUT_STRING(msg, NBD_ATTR_BACKEND_IDENTIFIER, identifier);
 
 	sock_attr = nla_nest_start(msg, NBD_ATTR_SOCKETS);
 	if (!sock_attr)
 		err("Couldn't nest the sockets for our connection\n");
-	for (i = 0; i < num_connects; i++) {
+	for (i = 0; i < cur_client->nconn; i++) {
 		struct nlattr *sock_opt;
 		sock_opt = nla_nest_start(msg, NBD_SOCK_ITEM);
 		if (!sock_opt)
@@ -204,12 +204,12 @@ static void netlink_configure(int index, int *sockfds, int num_connects,
 
 	ret = nl_send_sync(socket, msg);
 	if (ret < 0) {
-                if(geteuid() != 0) {
-                        err_code("Failed to setup device. Are you root?\n", ret);
-                } else {
-		        err_code("Failed to setup device, check dmesg\n", ret);
-                }
-        }
+		if(geteuid() != 0) {
+			err_code("Failed to setup device. Are you root?\n", ret);
+		} else {
+			err_code("Failed to setup device, check dmesg\n", ret);
+		}
+	}
 	return;
 nla_put_failure:
 	err("Failed to create netlink message\n");
@@ -220,10 +220,14 @@ static void netlink_disconnect(char *nbddev) {
 	struct nl_msg *msg;
 	int driver_id;
 	int ret;
+	char *local_dev = nbddev;
 
 	int index = -1;
 	if (nbddev) {
-		if (sscanf(nbddev, "/dev/nbd%d", &index) != 1)
+		if (!strncmp(local_dev, "/dev/", 5)) {
+			local_dev += 5;
+		}
+		if (sscanf(local_dev, "nbd%d", &index) != 1)
 			err("Invalid nbd device target\n");
 	}
 	if (index < 0)
@@ -246,9 +250,8 @@ nla_put_failure:
 	err("Failed to create netlink message\n");
 }
 #else
-static void netlink_configure(int index, int *sockfds, int num_connects,
-			      u64 size64, int blocksize, uint16_t flags,
-			      int timeout, const char *identifier)
+static void netlink_configure(int index, int *sockfds, uint16_t flags,
+			      const char *identifier)
 {
 }
 
@@ -257,7 +260,146 @@ static void netlink_disconnect(char *nbddev)
 }
 #endif /* HAVE_NETLINK */
 
-int check_conn(char* devname, int do_print) {
+#if HAVE_NETLINK
+static struct nla_policy nbd_device_policy[NBD_DEVICE_ATTR_MAX + 1] = {
+	[NBD_DEVICE_INDEX]		=	{ .type = NLA_U32 },
+	[NBD_DEVICE_CONNECTED]		=	{ .type = NLA_U8 },
+};
+
+static int status_callback(struct nl_msg *msg, void *arg) {
+	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
+	struct nlattr *msg_attr[NBD_ATTR_MAX + 1];
+	struct nlattr *attr;
+	int ret, rem;
+	int *connected = (int *)arg;
+
+	ret = nla_parse(msg_attr, NBD_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
+			genlmsg_attrlen(gnlh, 0), NULL);
+	if (ret)
+		return NL_OK;
+
+	if (!msg_attr[NBD_ATTR_DEVICE_LIST])
+		return NL_OK;
+
+	nla_for_each_nested(attr, msg_attr[NBD_ATTR_DEVICE_LIST], rem) {
+		struct nlattr *device[NBD_DEVICE_ATTR_MAX + 1];
+		uint32_t index;
+		uint8_t connected_status;
+
+		if (nla_type(attr) != NBD_DEVICE_ITEM)
+			continue;
+		
+		ret = nla_parse_nested(device, NBD_DEVICE_ATTR_MAX, attr,
+				       nbd_device_policy);
+		if (ret)
+			continue;
+
+		if (!device[NBD_DEVICE_INDEX] || !device[NBD_DEVICE_CONNECTED])
+			continue;
+
+		index = nla_get_u32(device[NBD_DEVICE_INDEX]);
+		connected_status = nla_get_u8(device[NBD_DEVICE_CONNECTED]);
+		
+		*connected = connected_status ? 0 : 1; /* 0 = connected, 1 = disconnected */
+		break; /* We only care about the first device for check_conn */
+	}
+	
+	return NL_OK;
+}
+
+static int netlink_check_conn(char* devname, int do_print) {
+	struct nl_sock *socket;
+	struct nl_msg *msg;
+	int driver_id, ret;
+	int index = -1;
+	char *local_dev = devname;
+	int connected = -1; /* -1 = unknown, 0 = connected, 1 = disconnected */
+
+	/* Parse device index from name */
+	if (!strncmp(local_dev, "/dev/", 5)) {
+		local_dev += 5;
+	}
+	if (sscanf(local_dev, "nbd%d", &index) != 1) {
+		return 2; /* Invalid device name */
+	}
+
+	/* Setup netlink socket */
+	socket = nl_socket_alloc();
+	if (!socket)
+		return 2;
+
+	if (genl_connect(socket)) {
+		nl_socket_free(socket);
+		return 2;
+	}
+
+	driver_id = genl_ctrl_resolve(socket, "nbd");
+	if (driver_id < 0) {
+		nl_socket_free(socket);
+		return 2;
+	}
+
+	/* Set up callback to handle response */
+	nl_socket_modify_cb(socket, NL_CB_VALID, NL_CB_CUSTOM, status_callback, &connected);
+
+	/* Create status request message */
+	msg = nlmsg_alloc();
+	if (!msg) {
+		nl_socket_free(socket);
+		return 2;
+	}
+
+	genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, driver_id, 0, 0,
+		    NBD_CMD_STATUS, 0);
+	NLA_PUT_U32(msg, NBD_ATTR_INDEX, index);
+
+	/* Send message and get response */
+	ret = nl_send_sync(socket, msg);
+	if (ret < 0) {
+		nl_socket_free(socket);
+		return 2;
+	}
+
+	/* Receive the response */
+	ret = nl_recvmsgs_default(socket);
+	if (ret < 0) {
+		nl_socket_free(socket);
+		return 2;
+	}
+
+	nl_socket_free(socket);
+
+	if (connected == -1) {
+		/* Device not found or error */
+		return 1;
+	}
+
+	if (do_print) {
+		if (connected == 0) {
+			printf("connected\n");
+		} else {
+			printf("disconnected\n");
+		}
+	}
+
+	return connected; /* 0 = connected, 1 = disconnected */
+
+nla_put_failure:
+	nlmsg_free(msg);
+	nl_socket_free(socket);
+	return 2;
+}
+#endif /* HAVE_NETLINK */
+
+int check_conn(char* devname, int do_print, int use_netlink) {
+#if HAVE_NETLINK
+	if (use_netlink) {
+		/* Use netlink method when enabled */
+		return netlink_check_conn(devname, do_print);
+	}
+	/* Fall through to old method when netlink disabled */
+#endif
+	/* Old method (fallback or when netlink not compiled in) */
 	char buf[256];
 	char* p;
 	int fd;
@@ -290,12 +432,33 @@ int check_conn(char* devname, int do_print) {
 	return 0;
 }
 
-int opennet() {
+int opennet(saved_connection_t *saved_conn) {
 	int sock;
 	struct addrinfo hints;
 	struct addrinfo *ai = NULL;
 	struct addrinfo *rp = NULL;
 	int e;
+
+	if (saved_conn && saved_conn->ai) {
+		/* Use saved address info */
+		for(rp = saved_conn->ai; rp != NULL; rp = rp->ai_next) {
+			sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+
+			if(sock == -1)
+				continue;	/* error */
+
+			if(connect(sock, rp->ai_addr, rp->ai_addrlen) != -1)
+				break;		/* success */
+
+			close(sock);
+		}
+
+		if (rp != NULL) {
+			setmysockopt(sock);
+			return sock;
+		}
+		/* Fall back to fresh lookup if saved connection fails */
+	}
 
 	memset(&hints,'\0',sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
@@ -303,12 +466,21 @@ int opennet() {
 	hints.ai_flags = AI_ADDRCONFIG | AI_NUMERICSERV;
 	hints.ai_protocol = IPPROTO_TCP;
 
-	e = getaddrinfo(cur_client->hostn, cur_client->port, &hints, &ai);
+	e = getaddrinfo(saved_conn ? saved_conn->hostname : cur_client->hostn, 
+		       saved_conn ? saved_conn->port : cur_client->port, &hints, &ai);
 
 	if(e != 0) {
 		fprintf(stderr, "getaddrinfo failed: %s\n", gai_strerror(e));
 		freeaddrinfo(ai);
 		return -1;
+	}
+
+	/* Save the address info for future use */
+	if (saved_conn) {
+		if (saved_conn->ai) {
+			freeaddrinfo(saved_conn->ai);
+		}
+		saved_conn->ai = ai;
 	}
 
 	for(rp = ai; rp != NULL; rp = rp->ai_next) {
@@ -326,18 +498,23 @@ int opennet() {
 	if (rp == NULL) {
 		err_nonfatal("Socket failed: %m");
 		sock = -1;
-		goto err;
+		if (!saved_conn) {
+			goto err;
+		}
+		return sock;
 	}
 
 	setmysockopt(sock);
+	if (!saved_conn) {
 err:
-	freeaddrinfo(ai);
+		freeaddrinfo(ai);
+	}
 	return sock;
 }
 
 int openunix() {
 	int sock;
-        char *path = cur_client->hostn;
+	char *path = cur_client->hostn;
 	struct sockaddr_un un_addr;
 	memset(&un_addr, 0, sizeof(un_addr));
 
@@ -557,7 +734,7 @@ void send_opt_exportname(int sock, uint16_t *flags, char* name, uint16_t global_
 }
 
 void negotiate(int *sockp, uint16_t *flags, uint32_t needed_flags, uint32_t client_flags, uint32_t do_opts) {
-	u64 magic;
+	uint64_t magic;
 	uint16_t tmp;
 	uint16_t global_flags;
 	char buf[256] = "\0\0\0\0\0\0\0\0\0";
@@ -594,8 +771,8 @@ void negotiate(int *sockp, uint16_t *flags, uint32_t needed_flags, uint32_t clie
 		err("Failed/2.1: %m");
 
 #if HAVE_GNUTLS && !defined(NOTLS)
-        /* TLS */
-        if (cur_client->tls) {
+	/* TLS */
+	if (cur_client->tls) {
 		int plainfd[2]; // [0] is used by the proxy, [1] is used by NBD
 		tlssession_t *s = NULL;
 		int ret;
@@ -761,6 +938,291 @@ void negotiate(int *sockp, uint16_t *flags, uint32_t needed_flags, uint32_t clie
 	free(rep);
 }
 
+#if HAVE_NETLINK
+#include <sys/select.h>
+
+/* Callback for persist mode multicast messages */
+static int persist_callback(struct nl_msg *msg, void *arg) {
+	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
+	struct nlattr *msg_attr[NBD_ATTR_MAX + 1];
+	struct nlattr *attr;
+	int ret, rem;
+	persist_connection_t *persist_conn = (persist_connection_t *)arg;
+	uint32_t device_index;
+
+	ret = nla_parse(msg_attr, NBD_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
+			genlmsg_attrlen(gnlh, 0), NULL);
+	if (ret)
+		return NL_OK;
+
+	/* Check if this message is for our device */
+	if (!msg_attr[NBD_ATTR_INDEX])
+		return NL_OK;
+	
+	device_index = nla_get_u32(msg_attr[NBD_ATTR_INDEX]);
+	/* TODO: Need to extract our device index and compare */
+	
+	switch (gnlh->cmd) {
+		case NBD_CMD_LINK_DEAD:
+			device_index = nla_get_u32(msg_attr[NBD_ATTR_INDEX]);
+			fprintf(stderr, "Received link dead notification for device %d\n", device_index);
+			if(device_index == persist_conn->device_index) {
+				fprintf(stderr, "Our device, triggering reconnect...");
+				persist_conn->link_dead = true;
+			}
+			break;
+		default:
+			break;
+	}
+	
+	return NL_OK;
+}
+
+/* Exponential backoff reconnection with maximum 3 minutes */
+static int reconnect_with_backoff(persist_connection_t *persist_conn, int *new_sockfds) {
+	int backoff_time = 1; /* Start with 1 second */
+	int max_backoff = 180; /* Maximum 3 minutes */
+	int attempt = 0;
+	int i;
+	
+	while (backoff_time <= max_backoff) {
+		fprintf(stderr, "Reconnection attempt %d, waiting %d seconds...\n", 
+			attempt + 1, backoff_time);
+		
+		sleep(backoff_time);
+		
+		/* Try to establish all connections */
+		for (i = 0; i < cur_client->nconn; i++) {
+			if (cur_client->b_unix) {
+				new_sockfds[i] = openunix();
+			} else {
+				new_sockfds[i] = opennet(persist_conn->conn);
+			}
+			
+			if (new_sockfds[i] < 0) {
+				/* Connection failed, clean up and retry */
+				int j;
+				for (j = 0; j < i; j++) {
+					close(new_sockfds[j]);
+				}
+				break;
+			}
+			
+			/* Negotiate connection parameters */
+			if (!cur_client->preinit) {
+				uint16_t new_flags = 0;
+				negotiate(&new_sockfds[i], &new_flags, 0, NBD_FLAG_C_FIXED_NEWSTYLE, 0);
+				/* TODO: Save and compare flags with original connection */
+			}
+		}
+		
+		/* Check if all connections were successful */
+		int all_success = 1;
+		for (i = 0; i < cur_client->nconn; i++) {
+			if (new_sockfds[i] < 0) {
+				all_success = 0;
+				break;
+			}
+		}
+		
+		if (all_success) {
+			fprintf(stderr, "Successfully reconnected after %d attempts\n", attempt + 1);
+			return 0;
+		}
+		
+		/* Exponential backoff */
+		backoff_time *= 2;
+		attempt++;
+	}
+	
+	fprintf(stderr, "Failed to reconnect after %d attempts, giving up\n", attempt);
+	return -1;
+}
+
+/* Send reconfigure message to kernel */
+static int netlink_reconfigure(int device_index, int *sockfds) {
+	struct nl_sock *socket;
+	struct nl_msg *msg;
+	struct nlattr *sock_attr;
+	int driver_id, i, ret;
+
+	socket = get_nbd_socket(&driver_id);
+	
+	msg = nlmsg_alloc();
+	if (!msg)
+		err("Couldn't allocate netlink message\n");
+	genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, driver_id, 0, 0,
+		    NBD_CMD_RECONFIGURE, 0);
+	if (device_index >= 0)
+		NLA_PUT_U32(msg, NBD_ATTR_INDEX, device_index);
+
+	sock_attr = nla_nest_start(msg, NBD_ATTR_SOCKETS);
+	if (!sock_attr)
+		err("Couldn't nest the sockets for reconnection\n");
+	
+	for (i = 0; i < cur_client->nconn; i++) {
+		struct nlattr *sock_opt;
+		sock_opt = nla_nest_start(msg, NBD_SOCK_ITEM);
+		if (!sock_opt)
+			err("Couldn't nest the sockets for our connection\n");
+		NLA_PUT_U32(msg, NBD_SOCK_FD, sockfds[i]);
+		nla_nest_end(msg, sock_opt);
+	}
+	nla_nest_end(msg, sock_attr);
+
+	ret = nl_send_sync(socket, msg);
+	if (ret < 0) {
+		err_code("Failed to reconfigure device, check dmesg\n", ret);
+		nl_socket_free(socket);
+		return -1;
+	}
+	
+	nl_socket_free(socket);
+	return 0;
+nla_put_failure:
+	err("Failed to create reconfigure netlink message\n");
+	return -1;
+}
+
+/* Cleanup function for persist connection */
+static void cleanup_persist_connection(persist_connection_t *persist_conn) {
+	if (!persist_conn)
+		return;
+		
+	if (persist_conn->conn) {
+		if (persist_conn->conn->ai) {
+			freeaddrinfo(persist_conn->conn->ai);
+		}
+		if (persist_conn->conn->hostname) {
+			free(persist_conn->conn->hostname);
+		}
+		if (persist_conn->conn->port) {
+			free(persist_conn->conn->port);
+		}
+		free(persist_conn->conn);
+	}
+}
+
+/* Main persist mode loop */
+static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t connection_flags) {
+	struct nl_sock *mcast_socket = NULL;
+	persist_connection_t persist_conn;
+	int driver_id;
+	int ret;
+	sigset_t mask, oldmask;
+	struct sigaction sa;
+
+	/* Initialize persist connection structure */
+	persist_conn.conn = malloc(sizeof(saved_connection_t));
+	if (!persist_conn.conn)
+		err("Cannot allocate saved connection\n");
+
+	memset(persist_conn.conn, 0, sizeof(saved_connection_t));
+	persist_conn.flags = connection_flags;
+	persist_conn.size64 = cur_client->size64;
+	persist_conn.blocksize = cur_client->bs;
+	persist_conn.timeout = cur_client->timeout;
+	persist_conn.device_index = device_index;
+	persist_conn.link_dead = false;
+
+	/* Save initial connection details */
+	if (!cur_client->b_unix) {
+		persist_conn.conn->hostname = strdup(cur_client->hostn);
+		persist_conn.conn->port = strdup(cur_client->port);
+		/* Perform initial address resolution and save */
+		opennet(persist_conn.conn);
+	}
+
+	/* Set up signal handling for clean shutdown */
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGINT);
+	sigaddset(&mask, SIGTERM);
+	sigprocmask(SIG_BLOCK, &mask, &oldmask);
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = SIG_IGN;
+	sigaction(SIGPIPE, &sa, NULL);
+
+	/* Set up multicast socket for listening to disconnection messages */
+	mcast_socket = nl_socket_alloc();
+	if (!mcast_socket)
+		err("Couldn't allocate multicast socket\n");
+	
+	if (genl_connect(mcast_socket))
+		err("Couldn't connect to the multicast socket\n");
+
+	nl_socket_disable_seq_check(mcast_socket);
+
+	driver_id = genl_ctrl_resolve(mcast_socket, "nbd");
+	if (driver_id < 0)
+		err("Couldn't resolve the nbd netlink family for multicast\n");
+
+	/* Join multicast group */
+	ret = nl_socket_add_membership(mcast_socket, genl_ctrl_resolve_grp(mcast_socket, "nbd", NBD_GENL_MCAST_GROUP_NAME));
+	if (ret < 0)
+		err("Couldn't join nbd multicast group\n");
+
+	/* Set up callback for multicast messages */
+	nl_socket_modify_cb(mcast_socket, NL_CB_VALID, NL_CB_CUSTOM, persist_callback, &persist_conn);
+
+	fprintf(stderr, "Persist mode active, monitoring device %d\n", device_index);
+
+	/* Main monitoring loop */
+	while (1) {
+		fd_set readfds;
+		int max_fd = nl_socket_get_fd(mcast_socket);
+
+		FD_ZERO(&readfds);
+		FD_SET(max_fd, &readfds);
+
+		/* Temporarily unblock signals for pselect */
+		sigprocmask(SIG_SETMASK, &oldmask, NULL);
+
+		ret = pselect(max_fd + 1, &readfds, NULL, NULL, NULL, &oldmask);
+
+		/* Re-block signals */
+		sigprocmask(SIG_BLOCK, &mask, NULL);
+
+		if (ret < 0) {
+			if (errno == EINTR) {
+				fprintf(stderr, "Received interrupt signal, shutting down persist mode\n");
+				break; /* Exit cleanly on interrupt */
+			}
+			err("Select failed in persist mode: %m\n");
+		}
+
+		if (ret > 0 && FD_ISSET(max_fd, &readfds)) {
+			/* Process netlink messages */
+			nl_recvmsgs_default(mcast_socket);
+			if(persist_conn.link_dead) {
+				int *new_sockfds = malloc(sizeof(int) * cur_client->nconn);
+				if(!new_sockfds) {
+					err("Cannot allocate socket fd array");
+				}
+
+				if(reconnect_with_backoff(&persist_conn, new_sockfds) == 0
+						&& netlink_reconfigure(device_index, new_sockfds) == 0) {
+					persist_conn.link_dead = 0;
+				}
+				free(new_sockfds);
+			}
+		}
+	}
+
+	/* Cleanup */
+	cleanup_persist_connection(&persist_conn);
+
+	if (mcast_socket) {
+		nl_socket_free(mcast_socket);
+	}
+
+	sigprocmask(SIG_SETMASK, &oldmask, NULL);
+
+	return 0;
+}
+
+#endif /* HAVE_NETLINK */
+
 bool get_from_config() {
 	bool retval = false;
 	yyin = fopen(SYSCONFDIR "/nbdtab", "r");
@@ -780,7 +1242,7 @@ bool get_from_config() {
 		goto out;
 	}
 
-        retval = true;
+	retval = true;
 out:
 	if(yyin != NULL) {
 		fclose(yyin);
@@ -791,7 +1253,7 @@ out:
 	return retval;
 }
 
-void setsizes(int nbd, u64 size64, int blocksize, u32 flags) {
+void setsizes(int nbd, uint64_t size64, int blocksize, uint32_t flags) {
 	unsigned long size;
 	int read_only = (flags & NBD_FLAG_READ_ONLY) ? 1 : 0;
 
@@ -799,14 +1261,14 @@ void setsizes(int nbd, u64 size64, int blocksize, u32 flags) {
 		err("Device too large.\n");
 	else {
 		int tmp_blocksize = 4096;
-		if (size64 / (u64)blocksize <= (uint64_t)~0UL)
+		if (size64 / (uint64_t)blocksize <= (uint64_t)~0UL)
 			tmp_blocksize = blocksize;
 		if (ioctl(nbd, NBD_SET_BLKSIZE, tmp_blocksize) < 0) {
 			fprintf(stderr, "Failed to set blocksize %d\n",
 				tmp_blocksize);
 			err("Ioctl/1.1a failed: %m\n");
 		}
-		size = (unsigned long)(size64 / (u64)tmp_blocksize);
+		size = (unsigned long)(size64 / (uint64_t)tmp_blocksize);
 		if (ioctl(nbd, NBD_SET_SIZE_BLOCKS, size) < 0)
 			err("Ioctl/1.1b failed: %m\n");
 		if (tmp_blocksize != blocksize) {
@@ -816,7 +1278,7 @@ void setsizes(int nbd, u64 size64, int blocksize, u32 flags) {
 				err("Ioctl/1.1c failed: %m\n");
 			}
 		}
-		fprintf(stderr, "bs=%d, sz=%" PRIu64 " bytes\n", blocksize, (u64)tmp_blocksize * size);
+		fprintf(stderr, "bs=%d, sz=%" PRIu64 " bytes\n", blocksize, (uint64_t)tmp_blocksize * size);
 	}
 
 	ioctl(nbd, NBD_CLEAR_SOCK);
@@ -914,24 +1376,12 @@ void disconnect(char* device) {
 	close(nbd);
 }
 
-static const char *short_opts = "-B:b:c:d:gH:hlnN:PpRSst:uVxy:"
-#if HAVE_NETLINK
-	"i:L"
-#endif
-#if HAVE_GNUTLS
-	"A:C:F:K:"
-#endif
-	;
-
 int main(int argc, char *argv[]) {
 	char* port=NBD_DEFAULT_PORT;
 	int sock, nbd;
-	int cont=0;
 	int G_GNUC_UNUSED nofork=0; // if -dNOFORK
 	pid_t main_pid;
 	uint16_t flags = 0;
-	int c;
-	int nonspecial=0;
 	uint16_t needed_flags=0;
 	uint32_t cflags=NBD_FLAG_C_FIXED_NEWSTYLE;
 	uint32_t opts=0;
@@ -939,221 +1389,71 @@ int main(int argc, char *argv[]) {
 	struct sigaction sa;
 	char *identifier = NULL;
 	int netlink = HAVE_NETLINK;
-	int need_disconnect = 0;
 	int *sockfds;
-	struct option long_options[] = {
-		{ "cacertfile", required_argument, NULL, 'A' },
-		{ "block-size", required_argument, NULL, 'b' },
-		{ "size", required_argument, NULL, 'B' },
-		{ "check", required_argument, NULL, 'c' },
-		{ "connections", required_argument, NULL, 'C'},
-		{ "disconnect", required_argument, NULL, 'd' },
-		{ "certfile", required_argument, NULL, 'F' },
-		{ "no-optgo", no_argument, NULL, 'g' },
-		{ "help", no_argument, NULL, 'h' },
-		{ "tlshostname", required_argument, NULL, 'H' },
-#if HAVE_NETLINK
-		{ "identifier", required_argument, NULL, 'i' },
-#endif
-		{ "keyfile", required_argument, NULL, 'K' },
-		{ "list", no_argument, NULL, 'l' },
-#if HAVE_NETLINK
-		{ "nonetlink", no_argument, NULL, 'L' },
-#endif
-		{ "systemd-mark", no_argument, NULL, 'm' },
-		{ "nofork", no_argument, NULL, 'n' },
-		{ "name", required_argument, NULL, 'N' },
-		{ "persist", no_argument, NULL, 'p' },
-		{ "preinit", no_argument, NULL, 'P' },
-		{ "readonly", no_argument, NULL, 'R' },
-		{ "swap", no_argument, NULL, 's' },
-		{ "timeout", required_argument, NULL, 't' },
-		{ "unix", no_argument, NULL, 'u' },
-		{ "version", no_argument, NULL, 'V' },
-		{ "enable-tls", no_argument, NULL, 'x' },
-		{ "priority", required_argument, NULL, 'y' },
-		{ 0, 0, 0, 0 },
-	};
 	int i;
 
 	logging(MY_NAME);
 
 #if HAVE_GNUTLS && !defined(NOTLS)
-        tlssession_init();
+	tlssession_init();
 #endif
-        cur_client = calloc(sizeof(CLIENT), 1);
-        cur_client->bs = 512;
-        cur_client->nconn = 1;
-        cur_client->port = NBD_DEFAULT_PORT;
+	cur_client = calloc(sizeof(CLIENT), 1);
+	init_client(cur_client);
 
-	while((c=getopt_long_only(argc, argv, short_opts, long_options, NULL))>=0) {
-		switch(c) {
-		case 1:
-			// non-option argument
-			if(strchr(optarg, '=')) {
-				// old-style 'bs=' or 'timeout='
-				// argument
-				fprintf(stderr, "WARNING: old-style command-line argument encountered. This is deprecated.\n");
-				if(!strncmp(optarg, "bs=", 3)) {
-					optarg+=3;
-					goto blocksize;
-				}
-				if(!strncmp(optarg, "timeout=", 8)) {
-					optarg+=8;
-					goto timeout;
-				}
-				usage("unknown option %s encountered", optarg);
-				exit(EXIT_FAILURE);
-			}
-			switch(nonspecial++) {
-				case 0:
-					// host
-					cur_client->hostn=optarg;
-					break;
-				case 1:
-					// port
-					if(!strtol(optarg, NULL, 0)) {
-						// not parseable as a number, assume it's the device
-						cur_client->dev = optarg;
-						nonspecial++;
-					} else {
-						port = optarg;
-					}
-					break;
-				case 2:
-					// device
-					cur_client->dev = optarg;
-					break;
-				default:
-					usage("too many non-option arguments specified");
-					exit(EXIT_FAILURE);
-			}
-			break;
-		case 'b':
-		      blocksize:
-			cur_client->bs=(int)strtol(optarg, NULL, 0);
-			if(cur_client->bs == 0 || (cur_client->bs % 512) != 0) {
-				fprintf(stderr, "E: blocksize is not a multiple of 512! This is not allowed\n");
-				exit(EXIT_FAILURE);
-			}
-			break;
-		case 'B':
-			cur_client->force_size64=(uint64_t)strtoull(optarg, NULL, 0);
-			if(cur_client->force_size64 == 0) {
-				fprintf(stderr, "E: Invalid size\n");
-				exit(EXIT_FAILURE);
-			}
-			break;
-		case 'c':
-			return check_conn(optarg, 1);
-		case 'C':
-			cur_client->nconn = (int)strtol(optarg, NULL, 0);
-			break;
-		case 'd':
-			need_disconnect = 1;
-			cur_client->dev = strdup(optarg);
-			break;
-		case 'g':
-			cur_client->no_optgo = true;
-			break;
-		case 'h':
-			usage(NULL);
-			exit(EXIT_SUCCESS);
+	// Use refactored argument parsing
+	parse_result_t parse_result = parse_nbd_client_args(argc, argv, cur_client);
+	
+	// Update identifier and netlink from parsing results
 #if HAVE_NETLINK
-		case 'i':
-			identifier = optarg;
-			break;
+	if (parse_result.identifier) {
+		identifier = parse_result.identifier;
+	}
+	if (parse_result.nonetlink) {
+		netlink = 0;
+	}
 #endif
-		case 'l':
-			needed_flags |= NBD_FLAG_FIXED_NEWSTYLE;
-			opts |= NBDC_DO_LIST;
-			cur_client->dev="";
-			break;
-#if HAVE_NETLINK
-		case 'L':
-			netlink = 0;
-			break;
-#endif
-		case 'm':
-			argv[0][0] = '@';
-			break;
-		case 'n':
-			nofork=1;
-			break;
-		case 'N':
-			cur_client->name = optarg;
-			break;
-		case 'p':
-			cont=1;
-			break;
-		case 'P':
-			cur_client->preinit = true;
-			break;
-		case 'R':
-			cur_client->force_ro = true;
-			break;
-		case 's':
-			cur_client->swap = true;
-			break;
-		case 't':
-		      timeout:
-			cur_client->timeout = strtol(optarg, NULL, 0);
-			break;
-		case 'u':
-			cur_client->b_unix = 1;
-			break;
-		case 'V':
+	
+	// Handle immediate exit cases from argument parsing
+	if (parse_result.should_exit) {
+		if (parse_result.show_version) {
 			printf("This is %s, from %s\n", PROG_NAME, PACKAGE_STRING);
 			return 0;
-#if HAVE_GNUTLS && !defined(NOTLS)
-		case 'x':
-			cur_client->tls = true;
-			break;
-                case 'F':
-                        cur_client->cert=strdup(optarg);
-                        break;
-                case 'K':
-                        cur_client->key=strdup(optarg);
-                        break;
-                case 'A':
-                        cur_client->cacert=strdup(optarg);
-                        break;
-                case 'H':
-                        cur_client->tlshostn=strdup(optarg);
-                        break;
-                case 'y':
-                        cur_client->priority=strdup(optarg);
-                        break;
-#else
-                case 'F':
-                case 'K':
-                case 'H':
-                case 'A':
-		        case 'y':
-			fprintf(stderr, "E: TLS support not compiled in\n");
-                        exit(EXIT_FAILURE);
-#endif
-		default:
-			fprintf(stderr, "E: option eaten by 42 mice\n");
-			exit(EXIT_FAILURE);
 		}
+		if (parse_result.error_msg[0] != '\0') {
+			usage(parse_result.error_msg);
+		} else {
+			usage(NULL);
+		}
+		exit(parse_result.exit_code);
 	}
 
-	if (need_disconnect) {
+	// Handle check_conn request after all options are processed
+	if (parse_result.check_conn) {
+		return check_conn(parse_result.check_device, 1, netlink);
+	}
+
+	if (parse_result.need_disconnect) {
 		if (netlink)
 			netlink_disconnect(cur_client->dev);
 		else
 			disconnect(cur_client->dev);
 		exit(EXIT_SUCCESS);
 	}
+
+	// Handle list exports
+	if (parse_result.list_exports) {
+		needed_flags |= NBD_FLAG_FIXED_NEWSTYLE;
+		opts |= NBDC_DO_LIST;
+	}
+
 #ifdef __ANDROID__
-  if (swap)
+  if (cur_client->swap)
     err("swap option unsupported on Android because mlockall is unsupported.");
 #endif
 	if(cur_client->hostn) {
 		if((!cur_client->name || !cur_client->dev) && !(opts & NBDC_DO_LIST)) {
 			if(!strncmp(cur_client->hostn, "nbd", 3) || !strncmp(cur_client->hostn, "/dev/nbd", 8)) {
-                                cur_client->dev = cur_client->hostn;
+				cur_client->dev = cur_client->hostn;
 				if(!get_from_config()) {
 					usage("no valid configuration for specified device found", cur_client->hostn);
 					exit(EXIT_FAILURE);
@@ -1168,7 +1468,7 @@ int main(int argc, char *argv[]) {
 		exit(EXIT_FAILURE);
 	}
 
-        if (cur_client->key && !cur_client->cert)
+	if (cur_client->key && !cur_client->cert)
 		cur_client->cert = strdup(cur_client->key);
 
 	if (cur_client->cert != NULL || cur_client->key != NULL || cur_client->cacert != NULL || cur_client->tlshostn != NULL) {
@@ -1186,8 +1486,8 @@ int main(int argc, char *argv[]) {
 		}
 	}
 
-        if (!cur_client->tlshostn && cur_client->hostn && !cur_client->b_unix)
-                cur_client->tlshostn = strdup(cur_client->hostn);
+	if (!cur_client->tlshostn && cur_client->hostn && !cur_client->b_unix)
+		cur_client->tlshostn = strdup(cur_client->hostn);
 
 	if (netlink)
 		nofork = 1;
@@ -1221,9 +1521,9 @@ int main(int argc, char *argv[]) {
 
 	for (i = 0; i < cur_client->nconn; i++) {
 		if (cur_client->b_unix)
-			sock = openunix(cur_client->hostn);
+			sock = openunix();
 		else
-			sock = opennet(cur_client->hostn, cur_client->port);
+			sock = opennet(NULL);
 		if (sock < 0)
 			exit(EXIT_FAILURE);
 
@@ -1257,12 +1557,20 @@ int main(int argc, char *argv[]) {
 	if (netlink) {
 		int index = -1;
 		if (cur_client->dev) {
-			if (sscanf(cur_client->dev, "/dev/nbd%d", &index) != 1)
+			char *local_dev = cur_client->dev;
+			if(!strncmp(local_dev, "/dev/", 5)) {
+				local_dev += 5;
+			}
+			if (sscanf(local_dev, "nbd%d", &index) != 1)
 				err("Invalid nbd device target\n");
 		}
-		netlink_configure(index, sockfds, cur_client->nconn,
-				  cur_client->size64, cur_client->bs, flags, cur_client->timeout,
-				  identifier);
+		netlink_configure(index, sockfds, flags, identifier);
+		
+		/* If persist mode is enabled, start the monitoring loop */
+		if (cur_client->persist) {
+			return persist_mode_main(index, sockfds, flags);
+		}
+		
 		return 0;
 	}
 	/* Go daemon */
@@ -1304,7 +1612,7 @@ int main(int argc, char *argv[]) {
 				.tv_sec = 0,
 				.tv_nsec = 100000000,
 			};
-			while(check_conn(cur_client->dev, 0)) {
+			while(check_conn(cur_client->dev, 0, 0)) {
 				if (main_pid != getppid()) {
 					/* check_conn() will not return 0 when nbd disconnected
 					 * and parent exited during this loop. So the child has to
@@ -1327,9 +1635,9 @@ int main(int argc, char *argv[]) {
 			if(error==EBADR) {
 				/* The user probably did 'nbd-client -d' on us.
 				 * quit */
-				cont=0;
+				cur_client->persist = false;
 			} else {
-				if(cont) {
+				if(cur_client->persist) {
 					uint64_t old_size = cur_client->size64;
 					uint16_t new_flags;
 
@@ -1339,7 +1647,7 @@ int main(int argc, char *argv[]) {
 						if (cur_client->b_unix)
 							sock = openunix();
 						else
-							sock = opennet();
+							sock = opennet(NULL);
 						if (sock >= 0)
 							break;
 						sleep (1);
@@ -1363,9 +1671,9 @@ int main(int argc, char *argv[]) {
 			 * happened at this point. Probably best to quit, now
 			 */
 			fprintf(stderr, "Kernel call returned.\n");
-			cont=0;
+			cur_client->persist = false;
 		}
-	} while(cont);
+	} while(cur_client->persist);
 	printf("sock, ");
 	ioctl(nbd, NBD_CLEAR_SOCK);
 	printf("done\n");

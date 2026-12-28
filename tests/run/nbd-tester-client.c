@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include "config.h"
 #include "lfs.h"
+#include "nbd.h"
 #include <netinet/in.h>
 #include <glib.h>
 
@@ -363,7 +364,7 @@ int setup_connection_common(int sock, char *name, CONNECTION_TYPE ctype,
 			    int *serverflags, int testflags)
 {
 	char buf[256];
-	u64 tmp64;
+	uint64_t tmp64;
 	uint64_t mymagic = (name ? opts_magic : cliserv_magic);
 	uint32_t tmp32 = 0;
 	uint16_t handshakeflags = 0;
@@ -675,7 +676,7 @@ int setup_inetd_connection(gchar **argv)
 int close_connection(int sock, CLOSE_TYPE type)
 {
 	struct nbd_request req;
-	u64 counter = 0;
+	uint64_t counter = 0;
 
 	switch (type) {
 	case CONNECTION_CLOSE_PROPERLY:
@@ -831,7 +832,7 @@ int handshake_test(char *name, int sock, char close_sock, int testflags)
 {
 	int retval = -1;
 	int serverflags = 0;
-	u64 tmp64;
+	uint64_t tmp64;
 	uint32_t tmp32 = 0;
 
 	/* This should work */
@@ -1114,7 +1115,7 @@ static inline void makebuf(char *buf, uint64_t seq, uint64_t blknum)
 	uint64_t *p = (uint64_t *) buf;
 	int i;
 	if (!seq) {
-		bzero(buf, 512);
+		memset(buf, '\0', 512);
 		return;
 	}
 	for (i = 0; i < 512 / sizeof(uint64_t); i++) {

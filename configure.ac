@@ -264,9 +264,9 @@ AC_CHECK_HEADERS([sys/mount.h],,,
 ]])
 AC_CHECK_HEADERS([arpa/inet.h fcntl.h netdb.h netinet/in.h sys/ioctl.h sys/socket.h syslog.h linux/types.h sys/dirent.h sys/uio.h])
 PKG_CHECK_MODULES(GLIB, [glib-2.0 >= 2.32.0 gthread-2.0 >= 2.32.0], [HAVE_GLIB=yes], AC_MSG_ERROR([Missing glib]))
-#PKG_CHECK_MODULES(SW, [socket_wrapper], [HAVE_SW=yes], [HAVE_SW=no])
-#PKG_CHECK_MODULES(NW, [nss_wrapper], [HAVE_NW=yes], [HAVE_NW=no])
-#AM_CONDITIONAL(CWRAP, test "$HAVE_SW" = "yes" -a "$HAVE_NW" = "yes")
+PKG_CHECK_MODULES(SW, [socket_wrapper], [HAVE_SW=yes], [HAVE_SW=no])
+PKG_CHECK_MODULES(NW, [nss_wrapper], [HAVE_NW=yes], [HAVE_NW=no])
+AM_CONDITIONAL(CWRAP, test "$HAVE_SW" = "yes" -a "$HAVE_NW" = "yes")
 
 my_save_cflags="$CFLAGS"
 my_save_libs="$LIBS"
@@ -287,29 +287,13 @@ AC_PREPROC_IFELSE(
 	[AC_MSG_RESULT([yes]); NEED_BSD_SOURCE=1])
 AC_DEFINE([NEED_BSD_SOURCE], $NEED_BSD_SOURCE, [Define to 1 if _BSD_SOURCE needs to be defined before certain inclusions])
 
-AC_ARG_WITH([libnl],
-	[AS_HELP_STRING([--without-libnl],
-		[do not use libnl])],
-	[],
-	[with_libnl=check]
+PKG_CHECK_MODULES(LIBNL3, libnl-genl-3.0 >= 3.1,
+	[HAVE_NETLINK=1
+	AC_DEFINE(HAVE_NETLINK, 1, [Define to 1 if we have netlink support])
+	CFLAGS="$CFLAGS $LIBNL3_CFLAGS"
+	LIBS="$LIBS $LIBNL3_LIBS"],
+	AC_MSG_ERROR([required dependency libnl-genl not found or too old])
 )
-if test "x$with_libnl" != "xno"; then
-	PKG_CHECK_MODULES(LIBNL3, libnl-genl-3.0 >= 3.1,
-		[HAVE_NETLINK=1
-		AC_DEFINE(HAVE_NETLINK, 1, [Define to 1 if we have netlink support])
-		CFLAGS="$CFLAGS $LIBNL3_CFLAGS"
-		LIBS="$LIBS $LIBNL3_LIBS"],
-		[if test "x$with_libnl" = "xyes"; then
-			AC_MSG_ERROR([--with-libnl given but cannot find libnl])
-		else
-			HAVE_NETLINK=0
-			AC_DEFINE(HAVE_NETLINK, 0)
-		fi]
-	)
-else
-	HAVE_NETLINK=0
-	AC_DEFINE(HAVE_NETLINK, 0, [Define to 1 if we have netlink support])
-fi
 
 AM_CONDITIONAL(NETLINK, [test "$HAVE_NETLINK" = "1"])
 
@@ -367,7 +351,8 @@ AM_CONDITIONAL(GZNBD, [test "x$ENABLE_GZNBD" = "xyes"])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_LINKS([tests/run/buffer.c:buffer.c
 		 tests/run/crypto-gnutls.c:crypto-gnutls.c
-		 tests/run/cliserv.c:cliserv.c])
+		 tests/run/cliserv.c:cliserv.c
+		 tests/code/args.c:args.c])
 AC_CONFIG_FILES([Makefile
 		 doc/Doxyfile
 		 doc/Makefile
