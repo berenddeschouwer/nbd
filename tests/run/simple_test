@@ -386,6 +386,37 @@ EOF
 		./nbd-tester-client -N export1 -t "${mydir}/integrity-test.tr" -C "${certdir}/selfsigned-cert.pem" -K "${certdir}/selfsigned-key.pem" -F localhost
 		retval=$?
 	;;
+	*/waitfilesignal)
+		# Test that clients can connect after the server was told that the
+		# file it waits for has appeared. This used to be a race, so try
+		# it a number of times.
+		cat >${conffile} <<EOF
+[generic]
+[export1]
+	exportname = $tmpnam
+	filesize = 4194304
+	waitfile = true
+EOF
+		../../nbd-server -C ${conffile} -p ${pidfile} &
+		PID=$!
+		sleep $DELAY
+		kill -USR1 $(cat ${pidfile})
+		retval=0
+		i=0
+		while [ $i -lt 30 ]
+		do
+			# The server may still return errors for reads until it has
+			# switched to the file, but it must not close the connection
+			if ! ./nbd-tester-client -N export1 localhost >${tmpdir}/client.out 2>&1 &&
+			   ! grep -q "Received error from server" ${tmpdir}/client.out
+			then
+				cat ${tmpdir}/client.out
+				retval=1
+				break
+			fi
+			i=$((i + 1))
+		done
+	;;
 	*/connstatus)
                 export LD_PRELOAD="$(pwd)/libnl_mock.so"
 		retval=0

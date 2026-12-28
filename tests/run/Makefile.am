@@ -10,7 +10,7 @@ TESTS_ENVIRONMENT=$(srcdir)/simple_test
 endif
 TESTS = cfg1 cfgmulti cfgnew cfgsize write flush integrity dirconfig list inetd \
 	rowrite tree rotree unix integrityhuge handshake tls tlswrongcert tlshuge \
-	connstatus nlconnect persist
+	connstatus nlconnect persist waitfilesignal
 XFAIL_TESTS=@RUN_XFAIL@
 check_PROGRAMS = nbd-tester-client
 nbd_tester_client_SOURCES = nbd-tester-client.c
@@ -41,6 +41,7 @@ tree:
 rotree:
 unix:
 inetd:
+waitfilesignal:
 handshake:
 tls:
 tlshuge:
