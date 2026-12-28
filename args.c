@@ -160,7 +160,8 @@ blocksize:
             client->no_optgo = true;
             break;
         case 'h':
-            usage_error(&result, ""); // Will show help
+            // Without an error message, main() will show the help
+            result.should_exit = true;
             return result;
 #if HAVE_NETLINK
         case 'i':
