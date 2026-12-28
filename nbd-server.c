@@ -2068,15 +2068,6 @@ bool setupexport(CLIENT* client) {
 	if (treefile || (client->server->flags & F_WAIT)) {
 		client->export = NULL; // this could be thousands of files so we open handles on demand although its slower
 		client->exportsize = client->server->expected_size; // available space is not checked, as it could change during runtime anyway
-
-		if(client->server->flags & F_WAIT){
-			pthread_t wait_file_thread;
-			if (pthread_create(&wait_file_thread, NULL, wait_file, client)){
-				DEBUG("failed to create wait_file thread");
-				return false;
-			}
-		}
-
 	} else {
 		client->export = g_array_new(TRUE, TRUE, sizeof(FILE_INFO));
 
@@ -2390,7 +2381,15 @@ static bool commit_client(CLIENT* client, SERVER* server) {
 	}
 
 	if (client->server->flags & F_WAIT) {
+		pthread_t wait_file_thread;
+
 		if(!copyonwrite_prepare(client)) {
+			return false;
+		}
+		/* If we already got SIGUSR1, then the thread uses the diff file
+		 * right away, so only start it once that has been set up */
+		if (pthread_create(&wait_file_thread, NULL, wait_file, client)) {
+			msg(LOG_ERR, "Failed to create wait_file thread");
 			return false;
 		}
 	}
