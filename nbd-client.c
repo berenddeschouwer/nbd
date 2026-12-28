@@ -1214,7 +1214,10 @@ static void G_GNUC_NORETURN reconnect_once(persist_connection_t *persist_conn) {
 	}
 
 	alarm(0);
-	/* The kernel takes its own references to the sockets */
+	for (i = 0; i < cur_client->nconn; i++)
+		discard_on_close(sockfds[i]);
+	/* The kernel takes its own references to the sockets, and ours are
+	 * closed when we exit */
 	if (netlink_reconfigure(persist_conn->device_index, sockfds) < 0)
 		exit(EXIT_FAILURE);
 	exit(EXIT_SUCCESS);
@@ -1419,19 +1422,9 @@ static int persist_mode_main(int device_index, int *initial_sockfds, uint16_t co
 
 				/* This may take a while, so allow interrupting it */
 				sigprocmask(SIG_SETMASK, &oldmask, NULL);
-				reconnected = reconnect_with_backoff(&persist_conn, new_sockfds);
+				reconnected = reconnect_with_backoff(&persist_conn);
 				sigprocmask(SIG_BLOCK, &mask, NULL);
-				if(reconnected) {
-					int i;
-
-					for (i = 0; i < cur_client->nconn; i++)
-						discard_on_close(new_sockfds[i]);
-					if (netlink_reconfigure(device_index, new_sockfds) == 0)
-						persist_conn.link_dead = 0;
-					/* The kernel has its own references */
-					for (i = 0; i < cur_client->nconn; i++)
-						close(new_sockfds[i]);
-				} else {
+				if(!reconnected) {
 					fprintf(stderr, "Device was disconnected, exiting\n");
 					break;
 				}

@@ -10,7 +10,6 @@ TESTS_ENVIRONMENT=$(srcdir)/simple_test
 endif
 TESTS = cfg1 cfgmulti cfgnew cfgsize write flush integrity dirconfig list inetd \
 	rowrite tree rotree unix integrityhuge handshake tls tlswrongcert tlshuge \
-	connstatus nlconnect persist nofork persistflags
 	connstatus nlconnect persist writezeroes syncerror waitfileflush \
 	cowoffsets waitfileoffsets cowlastpage waitfilelastpage discardunsent \
 	tlsdiscard nofork persistflags persistnonetlink

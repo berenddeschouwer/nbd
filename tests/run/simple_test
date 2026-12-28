@@ -833,6 +833,8 @@ EOF
 		done
 
 		set -e
+		;;
+
 	*/persistflags)
 		# Test that -persist only reconnects if the flags of the export
 		# are still compatible with those that the kernel uses
@@ -935,7 +937,8 @@ EOF
 			else
 				opts="${tmpdir}/nbd0 -nonetlink"
 			fi
-			MOCK_SOCKET_LOG=$log MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
+			MOCK_SOCKET_LOG=$log MOCK_DEVICE_CONNECTED=1 \
+			MOCK_PERSIST_TRIGGER=1 MOCK_PERSIST_INDEX=0 \
 			timeout 4s ../../nbd-client -N export 127.0.0.1 $opts -persist >${tmpdir}/client.out 2>&1
 			sleep $DELAY
 			if [ "$(grep -c "OK: socket discards" $log)" -eq 2 ] &&
